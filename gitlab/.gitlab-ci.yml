@@ -1,0 +1,277 @@
+image: docker.repository/cineck:latest
+
+stages:
+  - sync
+  - build
+  - release
+  - build-sonar
+  - sonarqube-vulnerability-report
+  - deploy
+  - clear-cache
+
+default:
+  tags:
+    - linux-amd64-xl
+    - privileged
+  retry:
+    max: 2
+    when:
+      - runner_system_failure  
+
+variables:
+  API_URL : "${CI_API_V4_URL}/projects/${CI_PROJECT_ID}"
+  SONAR_USER_HOME : "${CI_PROJECT_DIR}/.sonar"
+  GIT_DEPTH : "0"
+
+  # Release variables
+  AWS_ACCESS_KEY_ID: ""
+  AWS_SECRET_ACCESS_KEY: ""
+  S3_BUCKET_NAME: ""
+  AWS_DEFAULT_REGION: ""
+  GITLAB_USER_EMAIL: "marcin@piekarki.org.pl"
+  GITLAB_USER_NAME: "Cineck"
+
+  RELEASE_VERSION:
+    value: ""
+    description: "(Optional) - Valid only for release - Release version e.g. 1.26.0"
+
+  DEVELOPMENT_VERSION:
+    value: ""
+    description: "(Optional) - Valid only for release - snapshot version after release development e.g. 1.27.0-SNAPSHOT"
+
+  UPLOAD_TO_S3:
+    value: "false"
+    options:
+    - "true"
+    - "false"
+    description: "(Optional) - WIP"
+
+before_script:
+  - git config --global --add safe.directory /builds/$CI_PROJECT_PATH
+  - git config --global user.name "$GITLAB_USER_NAME"
+  - git config --global user.email "$GITLAB_USER_EMAIL"
+  - echo -e project path - $CI_PROJECT_PATH
+  - git remote set-url origin "https://gitehe:$GIT_ACCESS_TOKEN@$GITLAB_URL/$CI_PROJECT_PATH.git"
+  - git fetch --all
+    
+sync_to_stable:
+  stage: sync
+  script:
+    - export CI_PROJECT_ID
+    - bash deploy_scripts/mr.sh
+  rules:
+  rules:
+    - if: $CI_PIPELINE_SOURCE == 'merge_request_event'
+    - if: '$CI_COMMIT_BRANCH == "develop"'
+      when: always
+
+build-job:
+  stage: build
+  script:
+    - mvn clean install -s settings.xml
+  artifacts:
+    when: always
+    paths:
+      - all/target/*.zip
+    expire_in: 3 days
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "web" && $RELEASE_VERSION == "" && $DEVELOPMENT_VERSION == ""
+
+automated_release:
+  stage: release
+  script:
+    - echo -e "\033[33m=== Step 1 Creating release branch ===\033[0m"
+    - git checkout -B stable
+    - git pull origin stable --allow-unrelated-histories
+    - git checkout -b "release/$RELEASE_VERSION"
+    - echo -e "\033[33m=== Step 2 Updating version to ${RELEASE_VERSION} ===\033[0m"
+    - mvn versions:set -DnewVersion=${RELEASE_VERSION} -s settings.xml
+    - git add .
+    - git status
+    - git commit --no-verify -m 'chore:Bump version to ${RELEASE_VERSION} for release.' || true
+    - echo -e "\033[33m=== Step 3 Building project for release ${RELEASE_VERSION} ===\033[0m"
+    - mvn clean install -s settings.xml
+    - echo -e "\033[33m=== Step 4 Creating tag ${RELEASE_VERSION} ===\033[0m"
+    - git tag -a "${RELEASE_VERSION}" -m "Release version ${RELEASE_VERSION}"
+    - echo -e "\033[33m=== Step 5 Deploying version ${RELEASE_VERSION}to Artifactory ===\033[0m"
+    - mvn clean deploy -s settings.xml
+    - echo -e "\033[33m=== Step 6 Pushing changes and tag ===\033[0m"
+    - git push origin "release/${RELEASE_VERSION}"
+    - echo -e "\033[33m=== Step 7 Updating develop to next iteration version ${DEVELOPMENT_VERSION}===\033[0m"
+    - git checkout develop
+    - git pull origin develop
+    - mvn versions:set -DnewVersion=${DEVELOPMENT_VERSION} -s settings.xml
+    - git add .
+    - git commit --no-verify -m 'chore:Bump version to ${DEVELOPMENT_VERSION} for next iteration.' || true
+    - git push origin develop
+    - echo -e "\033[33m=== Merging release branch to develop ===\033[0m"
+    - echo -e "\033[33m=== Merging release/${RELEASE_VERSION} to develop ===\033[0m"
+    - git fetch origin
+    - git checkout develop
+    - git pull origin develop
+    - git merge "origin/release/${RELEASE_VERSION}" --no-ff -m "Merge release/${RELEASE_VERSION} into develop" || true
+    - git push origin develop
+    - echo -e "\033[33m=== Successfully merged release to develop ===\033[0m"
+    - echo -e "\033[33m=== Step 8 Summary:===\033[0m"
+    - echo -e "\033[33m=== Release Process Completed Successfully! ===\033[0m"
+    - echo "Released version- ${RELEASE_VERSION}"
+    - echo "Next iteration version- ${DEVELOPMENT_VERSION}"
+    - echo "Tagged commit- ${RELEASE_VERSION}"
+    - echo "Artifacts deployed to Artifactory"
+  artifacts:
+    when: always
+    paths:
+      - all/target/*.zip
+    expire_in: 3 days
+  rules:
+    - if: '$CI_PIPELINE_SOURCE == "web" && $RELEASE_VERSION && $DEVELOPMENT_VERSION'
+
+merge_to_master:
+  stage: release
+  needs:
+  - job: "automated_release"
+    optional: true
+  script:
+    - echo -e "\033[33m=== Merging release/${RELEASE_VERSION} to master ===\033[0m"
+    - git fetch origin
+    - git checkout master
+    - git pull origin master
+    - git merge "origin/release/${RELEASE_VERSION}" --no-ff -m "Merge release/${RELEASE_VERSION} into master" || true
+    - git push origin master
+    - echo -e "\033[33m=== Successfully merged release to master ===\033[0m"
+    - echo -e "\033[33m=== Cleanup:Deleting release branch ===\033[0m"
+    - echo -e "\033[33m=== Deleting release/${RELEASE_VERSION} branch ===\033[0m"
+    - git push origin --delete "release/${RELEASE_VERSION}" || true
+    - echo -e "\033[33m=== Release branch deleted ===\033[0m"
+  when: manual
+  rules:
+    - if: '$CI_PIPELINE_SOURCE == "web" && $RELEASE_VERSION && $DEVELOPMENT_VERSION'
+
+build-job:
+  stage: build
+  script:
+    - mvn clean install -s settings.xml
+  artifacts:
+    when: always
+    paths:
+      - all/target/*.zip
+    expire_in: 3 days
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "web" && $RELEASE_VERSION == "" && $DEVELOPMENT_VERSION == ""
+
+🟦deploy-dev-job:
+  stage: deploy
+  needs:
+  - job: "build-job"
+    optional: true
+  script:
+    - export DEPLOY_ENV=dev
+    - export AEM_AUTHOR_URL='https://aut.'$DEPLOY_ENV'.domain.com' AEM_PUB1_URL='https://pub1.'$DEPLOY_ENV'.domain.com' AEM_PUB2_URL='https://pub2.'$DEPLOY_ENV'.domain.com'
+    - POM_VERSION=$(ls all/target/*.zip)
+    - echo -e $POM_VERSION
+    - bash deploy_scripts/curl.sh $AEM_USER $AEM_PASSWORD $POM_VERSION $AEM_AUTHOR_URL
+    - bash deploy_scripts/curl.sh $AEM_USER $AEM_PASSWORD $POM_VERSION $AEM_PUB1_URL
+    - bash deploy_scripts/curl.sh $AEM_USER $AEM_PASSWORD $POM_VERSION $AEM_PUB2_URL
+  when: manual
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "web" && $RELEASE_VERSION == "" && $DEVELOPMENT_VERSION == ""
+
+🟨deploy-dev2-job:
+  stage: deploy
+  needs:
+  - job: "build-job"
+    optional: true
+  script:
+    - export DEPLOY_ENV=dev2
+    - export AEM_AUTHOR_URL='https://aut.'$DEPLOY_ENV'.domain.com' AEM_PUB1_URL='https://pub1.'$DEPLOY_ENV'.domain.com' AEM_PUB2_URL='https://pub2.'$DEPLOY_ENV'.domain.com'
+    - POM_VERSION=$(ls all/target/*.zip)
+    - echo -e $POM_VERSION
+    - bash deploy_scripts/curl.sh $AEM_USER $AEM_PASSWORD $POM_VERSION $AEM_AUTHOR_URL
+    - bash deploy_scripts/curl.sh $AEM_USER $AEM_PASSWORD $POM_VERSION $AEM_PUB1_URL
+    - bash deploy_scripts/curl.sh $AEM_USER $AEM_PASSWORD $POM_VERSION $AEM_PUB2_URL
+  when: manual
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "web" && $RELEASE_VERSION == "" && $DEVELOPMENT_VERSION == ""
+
+🟩deploy-test-job:
+  stage: deploy
+  needs:
+  - job: "build-job"
+    optional: true
+  script:
+    - export DEPLOY_ENV=test
+    - export AEM_AUTHOR_URL='https://aut.'$DEPLOY_ENV'.domain.com' AEM_PUB1_URL='https://pub1.'$DEPLOY_ENV'.domain.com' AEM_PUB2_URL='https://pub2.'$DEPLOY_ENV'.domain.com'
+    - POM_VERSION=$(ls all/target/*.zip)
+    - echo -e $POM_VERSION
+    - bash deploy_scripts/curl.sh $AEM_USER $AEM_PASSWORD $POM_VERSION $AEM_AUTHOR_URL
+    - bash deploy_scripts/curl.sh $AEM_USER $AEM_PASSWORD $POM_VERSION $AEM_PUB1_URL
+    - bash deploy_scripts/curl.sh $AEM_USER $AEM_PASSWORD $POM_VERSION $AEM_PUB2_URL
+  when: manual
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "web" && $RELEASE_VERSION == "" && $DEVELOPMENT_VERSION == ""
+
+🟦clear-cache-dev-job:
+  stage: clear-cache
+  needs:
+  - job: "🟦deploy-dev-job"
+    optional: true
+  script:
+    - export DEPLOY_ENV=dev
+    - bash deploy_scripts/clear-cache.sh
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "web" && $RELEASE_VERSION == "" && $DEVELOPMENT_VERSION == ""
+
+🟨clear-cache-dev2-job:
+  stage: clear-cache
+  needs:
+  - job: "🟨deploy-dev2-job"
+    optional: true
+  script:
+    - export DEPLOY_ENV=dev2
+    - bash deploy_scripts/clear-cache.sh
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "web" && $RELEASE_VERSION == "" && $DEVELOPMENT_VERSION == ""
+
+🟩clear-cache-test-job:
+  stage: clear-cache
+  needs:
+  - job: "🟩deploy-test-job"
+    optional: true
+  script:
+    - export DEPLOY_ENV=test
+    - bash deploy_scripts/clear-cache.sh
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "web" && $RELEASE_VERSION == "" && $DEVELOPMENT_VERSION == ""
+
+build-sonar:
+  stage: build-sonar
+  needs:
+  - job: "build-job"
+    optional: true
+  cache:
+    policy: pull-push
+    key: "sonar-cache-$CI_COMMIT_REF_SLUG"
+    paths:
+      - "${SONAR_USER_HOME}/cache"
+      - sonar-scanner/
+  script:
+    - mvn verify org.sonarsource.scanner.maven:sonar-maven-plugin:sonar -s settings.xml
+  allow_failure: true
+  rules:
+  - if: $CI_PIPELINE_SOURCE == "web" && $RELEASE_VERSION == "" && $DEVELOPMENT_VERSION == ""
+
+sonarqube-vulnerability-report:
+  stage: sonarqube-vulnerability-report
+  needs:
+  - job: "build-sonar"
+    optional: true
+  script:
+    - echo $CI_PROJECT_NAME
+    - 'curl -u "${SONAR_TOKEN}:" "https://sonarqube.domain.com/api/issues/gitlab_sast_export?projectKey=ppmp_$CI_PROJECT_NAME&branch=${CI_COMMIT_BRANCH}&pullRequest=${CI_MERGE_REQUEST_IID}" -o gl-sast-sonar-report.json'
+  allow_failure: true
+  rules:
+  - if: $CI_PIPELINE_SOURCE == "web" && $RELEASE_VERSION == "" && $DEVELOPMENT_VERSION == ""
+  artifacts:
+    expire_in: 1 day
+    reports:
+      sast: gl-sast-sonar-report.json
